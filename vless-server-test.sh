@@ -12101,7 +12101,7 @@ show_core_restart_schedule_status() {
         label=$(_core_schedule_format_hours "$hours")
         echo -e "  定时重启: ${G}● 已启用${NC} ${D}($label)${NC}"
     else
-        echo -e "  定时重启: ${R}○ 未启用${NC} ${D}(上海时间)${NC}"
+        echo -e "  定时重启: ${R}○ 未启用${NC}"
     fi
 }
 
@@ -13617,6 +13617,8 @@ declare -A ROUTING_PRESETS=(
     [block-cn-allow-domain]="googleplay.com,play.google.com,play.googleapis.com,play-lh.googleusercontent.com,play-games.googleusercontent.com,play-fe.googleapis.com,dl.google.com,apple.com,gstatic.com,gstatic.cn,xn--ngstr-lra8j.com,googleapis.com,googleapis.cn"
     [block-cn]="geosite:cn"
     [block-cn-ip]="geoip:cn"
+    # 禁止 BT/PT（tracker 域名）
+    [restrict-btpt]="geosite:tracker"
 )
 
 # 需要同时匹配 IP 的预设规则 (这些服务客户端会直连 IP)
@@ -13643,6 +13645,7 @@ declare -A ROUTING_PRESET_NAMES=(
     [block-cn-allow-domain]="大陆屏蔽-白名单(域名)"
     [block-cn]="大陆屏蔽-域名"
     [block-cn-ip]="大陆屏蔽-IP"
+    [restrict-btpt]="禁止 BT/PT (tracker)"
 )
 
 # 数据库：添加分流规则
@@ -14768,214 +14771,207 @@ test_routing() {
     return 0
 }
 
-# 访问限制预设（最小可用集）
-ACCESS_RESTRICT_CN_DOMAINS="geosite:cn,geoip:cn"
-ACCESS_RESTRICT_BTPT_DOMAINS="geosite:tracker"
+# ==================== 屏蔽规则（大陆域名+IP / BT-PT） ====================
+# 单一入口：分流管理 6) 「屏蔽中国大陆、屏蔽BT/PT规则配置」
+#   - 屏蔽大陆域名+IP：block-cn-allow-* (白名单直连) + block-cn / block-cn-ip (拦截)
+#   - 禁止 BT/PT     ：restrict-btpt (geosite:tracker -> 拦截)
+# 旧版「访问限制」的 restrict-cn-* / restrict-btpt-* 规则在进入面板时自动迁移。
 
-access_restriction_enabled() {
+# 旧版规则匹配表达式（均排除 block-cn* 家族，避免误删新规则）
+LEGACY_CN_RULE_JQ='((( .type // "") | startswith("block-cn")) | not) and (.id == "restrict-cn-geosite" or .id == "restrict-cn-geoip" or .type == "restrict-cn" or ((.outbound // "") == "block" and ((.domains // "") == "geosite:cn" or (.domains // "") == "geoip:cn")))'
+LEGACY_BTPT_RULE_JQ='(.type != "restrict-btpt") and (.id == "restrict-btpt-tracker" or .id == "restrict-btpt-trackers" or .id == "restrict-btpt-pt" or ((.outbound // "") == "block" and ((.domains // "") == "geosite:tracker" or (.domains // "") == "geosite:public-tracker" or (.domains // "") == "geosite:private-tracker" or (.domains // "") == "geosite:tracker,geosite:public-tracker,geosite:private-tracker" or (.domains // "") == "geosite:category-pt")))'
+
+# 统计符合条件（旧版）的规则数量
+_legacy_rule_count() {
+    local filter="$1"
+    [[ ! -f "$DB_FILE" ]] && { echo 0; return 0; }
+    local n
+    n=$(jq "[.routing_rules[]? | select($filter)] | length" "$DB_FILE" 2>/dev/null)
+    echo "${n:-0}"
+}
+
+# 从 DB 中删除符合条件的旧版规则
+_remove_legacy_rules() {
+    local filter="$1"
+    [[ ! -f "$DB_FILE" ]] && return 0
+    local tmp=$(mktemp)
+    jq ".routing_rules = [(.routing_rules // [])[]? | select((($filter)) | not)]" "$DB_FILE" > "$tmp" \
+        && mv "$tmp" "$DB_FILE"
+}
+
+btpt_enabled() {
     [[ ! -f "$DB_FILE" ]] && return 1
     local count
-    count=$(jq '[.routing_rules[]? | select(
-        (((.type // "") | startswith("block-cn")) | not) and (
-        .id == "restrict-cn-geosite" or
-        .id == "restrict-cn-geoip" or
-        .id == "restrict-btpt-tracker" or
-        .id == "restrict-btpt-trackers" or
-        .id == "restrict-btpt-pt" or
-        .type == "restrict-cn" or
-        .type == "restrict-btpt" or
-        ((.outbound // "") == "block" and (
-            (.domains // "") == "geosite:tracker,geosite:public-tracker,geosite:private-tracker" or
-            (.domains // "") == "geosite:category-pt" or
-            (.domains // "") == "geosite:cn" or
-            (.domains // "") == "geoip:cn" or
-            (.domains // "") == "geosite:tracker" or
-            (.domains // "") == "geosite:public-tracker" or
-            (.domains // "") == "geosite:private-tracker"
-        ))
-        )
-    )] | length' "$DB_FILE" 2>/dev/null)
+    count=$(jq "[.routing_rules[]? | select(.type == \"restrict-btpt\" or ($LEGACY_BTPT_RULE_JQ))] | length" "$DB_FILE" 2>/dev/null)
     [[ "${count:-0}" -gt 0 ]]
 }
 
-_enable_access_rule() {
-    local type="$1" domains="$2"
-    db_del_routing_rule "$type" "by_type"
-    db_add_routing_rule "$type" "block" "$domains" "as_is"
+# 删除旧版 CN 相关规则（仅旧家族，不触碰 block-cn*）
+_remove_legacy_cn_rules() {
+    _remove_legacy_rules "$LEGACY_CN_RULE_JQ"
 }
 
-cleanup_legacy_access_restriction_rules() {
-    [[ ! -f "$DB_FILE" ]] && return 0
-    local tmp=$(mktemp)
-    jq '.routing_rules = [.routing_rules[]? | select((
-        (((.type // "") | startswith("block-cn")) | not) and (
-        .id == "restrict-cn-geosite" or
-        .id == "restrict-cn-geoip" or
-        .id == "restrict-btpt-tracker" or
-        .id == "restrict-btpt-trackers" or
-        .id == "restrict-btpt-pt" or
-        .type == "restrict-cn" or
-        .type == "restrict-btpt" or
-        ((.outbound // "") == "block" and (
-            (.domains // "") == "geosite:tracker,geosite:public-tracker,geosite:private-tracker" or
-            (.domains // "") == "geosite:category-pt" or
-            (.domains // "") == "geosite:cn" or
-            (.domains // "") == "geoip:cn" or
-            (.domains // "") == "geosite:tracker" or
-            (.domains // "") == "geosite:public-tracker" or
-            (.domains // "") == "geosite:private-tracker"
-        ))
-        )
-    ) | not)]' "$DB_FILE" > "$tmp" && mv "$tmp" "$DB_FILE"
+_remove_legacy_btpt_rules() {
+    _remove_legacy_rules "$LEGACY_BTPT_RULE_JQ"
 }
 
-disable_access_restriction() {
-    db_del_routing_rule "restrict-cn" "by_type"
+# 旧版 CN 规则中是否包含指定目标（geosite:cn / geoip:cn）
+_legacy_cn_has() {
+    local pat="$1" n
+    n=$(jq "[.routing_rules[]? | select(($LEGACY_CN_RULE_JQ) and ((.domains // \"\") | contains(\"$pat\")))] | length" "$DB_FILE" 2>/dev/null)
+    [[ "${n:-0}" -gt 0 ]]
+}
+
+# 旧版「访问限制」-> 新屏蔽规则（等价迁移：拦截范围不变，不加白名单）
+migrate_legacy_access_restriction() {
+    [[ -f "$DB_FILE" ]] || return 0
+    local legacy_cn legacy_bt migrated=false
+    legacy_cn=$(_legacy_rule_count "$LEGACY_CN_RULE_JQ")
+    legacy_bt=$(_legacy_rule_count "$LEGACY_BTPT_RULE_JQ")
+    [[ "${legacy_cn:-0}" -eq 0 && "${legacy_bt:-0}" -eq 0 ]] && return 0
+
+    if [[ "${legacy_cn:-0}" -gt 0 ]]; then
+        local has_domain=false has_ip=false
+        _legacy_cn_has "geosite:cn" && has_domain=true
+        _legacy_cn_has "geoip:cn" && has_ip=true
+        # 旧规则只有 id、匹配不到域名时按完整集合处理
+        if [[ "$has_domain" == "false" && "$has_ip" == "false" ]]; then
+            has_domain=true
+            has_ip=true
+        fi
+        _remove_legacy_cn_rules
+        # 逐条补齐缺失的规则（已有 block-cn 但缺 block-cn-ip 时也不能漏）
+        if [[ "$has_domain" == "true" ]] && ! db_has_routing_rule "block-cn"; then
+            db_add_routing_rule "block-cn" "block" "" "as_is"
+        fi
+        if [[ "$has_ip" == "true" ]] && ! db_has_routing_rule "block-cn-ip"; then
+            db_add_routing_rule "block-cn-ip" "block" "" "as_is"
+        fi
+        migrated=true
+    fi
+    if [[ "${legacy_bt:-0}" -gt 0 ]]; then
+        _remove_legacy_btpt_rules
+        if ! btpt_enabled; then
+            db_add_routing_rule "restrict-btpt" "block" "" "as_is"
+        fi
+        migrated=true
+    fi
+
+    if [[ "$migrated" == "true" ]]; then
+        _info "已将旧版「访问限制」规则迁移到新的屏蔽配置（拦截范围不变）"
+        _info "如需 Google Play / Apple 白名单直连，请重新开关一次「屏蔽大陆域名+IP」"
+    fi
+    return 0
+}
+
+_disable_btpt_rules() {
     db_del_routing_rule "restrict-btpt" "by_type"
-    cleanup_legacy_access_restriction_rules
-    _regenerate_proxy_configs
-    _ok "访问限制已关闭"
-    _pause
+    _remove_legacy_btpt_rules
 }
 
-show_access_restriction_status() {
+enable_btpt() {
     _header
-    echo -e "  ${W}访问限制状态${NC}"
+    echo -e "  ${W}禁止 BT/PT${NC}"
     _line
-    local rules=$(db_get_routing_rules)
-    local cn_enabled="否" bt_enabled="否"
-    echo "$rules" | jq -e '.[] | select(
-        (((.type // "") | startswith("block-cn")) | not) and (
-        .id == "restrict-cn-geosite" or
-        .id == "restrict-cn-geoip" or
-        .type == "restrict-cn" or
-        ((.outbound // "") == "block" and ((.domains // "") == "geosite:cn" or (.domains // "") == "geoip:cn"))
-        )
-    )' >/dev/null 2>&1 && cn_enabled="是"
-    echo "$rules" | jq -e '.[] | select(
-        (((.type // "") | startswith("block-cn")) | not) and (
-        .id == "restrict-btpt-tracker" or
-        .id == "restrict-btpt-trackers" or
-        .id == "restrict-btpt-pt" or
-        .type == "restrict-btpt" or
-        ((.outbound // "") == "block" and (
-            (.domains // "") == "geosite:tracker" or
-            (.domains // "") == "geosite:public-tracker" or
-            (.domains // "") == "geosite:private-tracker" or
-            (.domains // "") == "geosite:tracker,geosite:public-tracker,geosite:private-tracker" or
-            (.domains // "") == "geosite:category-pt"
-        ))
-        )
-    )' >/dev/null 2>&1 && bt_enabled="是"
-    echo -e "  禁止回国: ${G}${cn_enabled}${NC}"
-    echo -e "  禁止 BT/PT: ${G}${bt_enabled}${NC}"
-    echo ""
-    echo -e "  ${D}当前预设规则:${NC}"
-    echo "$rules" | jq -r '.[] | select(
-        (((.type // "") | startswith("block-cn")) | not) and (
-        .id == "restrict-cn-geosite" or
-        .id == "restrict-cn-geoip" or
-        .id == "restrict-btpt-tracker" or
-        .id == "restrict-btpt-trackers" or
-        .id == "restrict-btpt-pt" or
-        .type == "restrict-cn" or
-        .type == "restrict-btpt" or
-        ((.outbound // "") == "block" and (
-            (.domains // "") == "geosite:cn" or
-            (.domains // "") == "geoip:cn" or
-            (.domains // "") == "geosite:tracker" or
-            (.domains // "") == "geosite:public-tracker" or
-            (.domains // "") == "geosite:private-tracker" or
-            (.domains // "") == "geosite:tracker,geosite:public-tracker,geosite:private-tracker" or
-            (.domains // "") == "geosite:category-pt"
-        ))
-        )
-    ) | "  • " + (.id // .type // "legacy") + " -> " + (.outbound // "") + " (" + (.domains // "") + ")"' 2>/dev/null || true
-    _line
-    read -rp "  按回车返回... " _
-}
-
-enable_access_restriction() {
-    _header
-    echo -e "  ${W}启用回国 / BT/PT 限制${NC}"
-    _line
-    echo -e "  ${D}将写入以下预设拦截规则:${NC}"
-    echo -e "  • geosite:cn / geoip:cn -> block"
-    echo -e "  • geosite:tracker -> block"
+    echo -e "  ${D}将写入以下规则 (Xray / Sing-box 均生效):${NC}"
+    echo -e "  • geosite:tracker (BT/PT tracker 域名) -> 拦截"
     echo ""
     read -rp "  确认启用? [Y/n]: " confirm
     [[ "$confirm" =~ ^[nN]$ ]] && return 0
-    cleanup_legacy_access_restriction_rules
-    db_add_routing_rule "custom" "block" "geosite:cn" "as_is"
-    python3 - "$DB_FILE" <<'PY2'
-import json,sys
-from pathlib import Path
-p=Path(sys.argv[1])
-d=json.loads(p.read_text())
-for r in d.get('routing_rules',[]):
-    if r.get('domains')=='geosite:cn' and r.get('outbound')=='block':
-        r['id']='restrict-cn-geosite'
-        break
-p.write_text(json.dumps(d,ensure_ascii=False,indent=2))
-PY2
-    db_add_routing_rule "custom" "block" "geoip:cn" "as_is"
-    python3 - "$DB_FILE" <<'PY2'
-import json,sys
-from pathlib import Path
-p=Path(sys.argv[1])
-d=json.loads(p.read_text())
-for r in d.get('routing_rules',[]):
-    if r.get('domains')=='geoip:cn' and r.get('outbound')=='block':
-        r['id']='restrict-cn-geoip'
-        break
-p.write_text(json.dumps(d,ensure_ascii=False,indent=2))
-PY2
-    db_add_routing_rule "custom" "block" "geosite:tracker" "as_is"
-    python3 - "$DB_FILE" <<'PY2'
-import json,sys
-from pathlib import Path
-p=Path(sys.argv[1])
-d=json.loads(p.read_text())
-for r in d.get('routing_rules',[]):
-    if r.get('domains')=='geosite:tracker' and r.get('outbound')=='block':
-        r['id']='restrict-btpt-tracker'
-        break
-p.write_text(json.dumps(d,ensure_ascii=False,indent=2))
-PY2
 
-    if [[ -n "$(get_singbox_protocols 2>/dev/null)" ]]; then
-        echo ""
-        _info "正在重建代理配置..."
-        _info "若本机首次为 Sing-box 启用访问限制，可能会额外下载并编译规则集"
+    _disable_btpt_rules
+    db_add_routing_rule "restrict-btpt" "block" "" "as_is"
+
+    _info "正在重建代理配置并重启核心..."
+    if _regenerate_proxy_configs; then
+        _ok "禁止 BT/PT 已启用"
+    else
+        _err "配置应用失败，请查看上方错误信息"
     fi
+    _pause
+}
 
-    _regenerate_proxy_configs
-    _ok "访问限制已启用"
-    sleep 1
-    return 0
+disable_btpt() {
+    _disable_btpt_rules
+    if _regenerate_proxy_configs; then
+        _ok "禁止 BT/PT 已关闭"
+    else
+        _err "规则已删除，但配置重载失败，请检查核心日志"
+    fi
+    _pause
+}
+
+show_blocking_status() {
+    _header
+    echo -e "  ${W}屏蔽规则详情${NC}"
+    _line
+    local cn_state="否" bt_state="否"
+    block_cn_enabled && cn_state="是"
+    btpt_enabled && bt_state="是"
+    echo -e "  屏蔽大陆域名+IP: ${G}${cn_state}${NC}"
+    echo -e "  禁止 BT/PT:      ${G}${bt_state}${NC}"
+    echo ""
+    echo -e "  ${D}规则说明 (按优先级):${NC}"
+    echo -e "  • 白名单 (Google Play / Apple 等) -> 直连"
+    echo -e "  • geosite:cn -> 拦截"
+    echo -e "  • geoip:cn -> 拦截"
+    echo -e "  • geosite:tracker (BT/PT) -> 拦截"
+    echo ""
+    local rules=$(db_get_routing_rules)
+    if [[ -n "$rules" && "$rules" != "[]" ]]; then
+        echo -e "  ${D}当前生效规则:${NC}"
+        echo "$rules" | jq -r '.[]? | select(
+            .type == "block-cn" or .type == "block-cn-ip" or
+            .type == "block-cn-allow-geo" or .type == "block-cn-allow-domain" or
+            .type == "restrict-btpt"
+        ) | "  • " + (.type // "") + " -> " + (.outbound // "") + " (" + (.domains // "") + ")"' 2>/dev/null || true
+    fi
+    _line
+    read -rp "  按回车返回... " _
 }
 
 manage_access_restrictions() {
     while true; do
         _header
-        echo -e "  ${W}访问限制${NC}"
+        echo -e "  ${W}屏蔽中国大陆、屏蔽BT/PT规则配置${NC}"
         _line
-        local access_action="启用回国 / BT/PT 限制"
-        access_restriction_enabled && access_action="关闭回国 / BT/PT 限制"
-        _item "1" "$access_action"
-        _item "2" "查看当前限制状态"
+        # 旧版规则迁移到新模型（幂等，仅改 DB，不重载配置；仅首次会打印提示）
+        migrate_legacy_access_restriction
+        local cn_state="${D}未启用${NC}" bt_state="${D}未启用${NC}"
+        local cn_action="启用屏蔽 (大陆域名+IP)" bt_action="启用禁止 (BT/PT)"
+        if block_cn_enabled; then
+            cn_state="${G}已启用${NC}"
+            cn_action="关闭屏蔽 (大陆域名+IP)"
+        fi
+        if btpt_enabled; then
+            bt_state="${G}已启用${NC}"
+            bt_action="关闭禁止 (BT/PT)"
+        fi
+        echo -e "  屏蔽大陆域名+IP: ${cn_state}"
+        echo -e "  禁止 BT/PT:      ${bt_state}"
+        _line
+        _item "1" "$cn_action"
+        _item "2" "$bt_action"
+        _item "3" "查看规则详情"
         _item "0" "返回"
         _line
         read -rp "  请选择: " choice
         case "$choice" in
             1)
-                if access_restriction_enabled; then
-                    disable_access_restriction
+                if block_cn_enabled; then
+                    disable_block_cn
                 else
-                    enable_access_restriction
+                    enable_block_cn
                 fi
                 ;;
-            2) show_access_restriction_status ;;
+            2)
+                if btpt_enabled; then
+                    disable_btpt
+                else
+                    enable_btpt
+                fi
+                ;;
+            3) show_blocking_status ;;
             0) return ;;
             *) _err "无效选择"; sleep 1 ;;
         esac
@@ -14999,35 +14995,19 @@ block_cn_enabled() {
     [[ "${count:-0}" -gt 0 ]]
 }
 
+# 含旧版规则：迁移前主界面也能正确显示为已启用
+block_cn_active() {
+    block_cn_enabled && return 0
+    [[ "$(_legacy_rule_count "$LEGACY_CN_RULE_JQ")" -gt 0 ]]
+}
+
 _disable_block_cn_rules() {
     db_del_routing_rule "block-cn-allow-geo" "by_type"
     db_del_routing_rule "block-cn-allow-domain" "by_type"
     db_del_routing_rule "block-cn" "by_type"
     db_del_routing_rule "block-cn-ip" "by_type"
-}
-
-show_block_cn_status() {
-    _header
-    echo -e "  ${W}屏蔽大陆域名+IP 状态${NC}"
-    _line
-    local state="否"
-    block_cn_enabled && state="是"
-    echo -e "  大陆域名+IP 屏蔽: ${G}${state}${NC}"
-    echo ""
-    echo -e "  ${D}规则说明 (按优先级):${NC}"
-    echo -e "  • 白名单 (Google Play / Apple 等) -> 直连"
-    echo -e "  • geosite:cn -> 拦截"
-    echo -e "  • geoip:cn -> 拦截"
-    if block_cn_enabled; then
-        echo ""
-        echo -e "  ${D}当前规则:${NC}"
-        db_get_routing_rules | jq -r '.[]? | select(
-            .type == "block-cn" or .type == "block-cn-ip" or
-            .type == "block-cn-allow-geo" or .type == "block-cn-allow-domain"
-        ) | "  • " + (.type // "") + " -> " + (.outbound // "") + " (" + (.domains // "") + ")"' 2>/dev/null || true
-    fi
-    _line
-    read -rp "  按回车返回... " _
+    # 一并清掉旧版「访问限制」的 CN 规则，避免关闭后仍在拦截
+    _remove_legacy_cn_rules
 }
 
 disable_block_cn() {
@@ -15070,37 +15050,6 @@ enable_block_cn() {
         _err "配置应用失败，请查看上方错误信息"
     fi
     _pause
-}
-
-manage_block_cn() {
-    while true; do
-        _header
-        echo -e "  ${W}屏蔽大陆域名+IP${NC}"
-        _line
-        local cn_state="未启用"
-        block_cn_enabled && cn_state="已启用"
-        echo -e "  当前状态: ${G}${cn_state}${NC}"
-        _line
-        local action="启用屏蔽 (大陆域名+IP)"
-        block_cn_enabled && action="关闭屏蔽 (大陆域名+IP)"
-        _item "1" "$action"
-        _item "2" "查看规则详情"
-        _item "0" "返回"
-        _line
-        read -rp "  请选择: " choice
-        case "$choice" in
-            1)
-                if block_cn_enabled; then
-                    disable_block_cn
-                else
-                    enable_block_cn
-                fi
-                ;;
-            2) show_block_cn_status ;;
-            0) return ;;
-            *) _err "无效选择"; sleep 1 ;;
-        esac
-    done
 }
 
 # 配置分流规则
@@ -16226,11 +16175,10 @@ manage_routing() {
         _item "3" "配置分流规则"
         _item "4" "直连出口设置"
         _item "5" "多IP入出站配置"
-        _item "6" "访问限制"
+        _item "6" "屏蔽中国大陆、屏蔽BT/PT规则配置"
         _item "7" "测试分流效果"
         _item "8" "查看当前配置"
         _item "9" "一键更新规则库 (Xray/Sing-box)"
-        _item "10" "屏蔽大陆域名+IP"
         _item "0" "返回"
         _line
         
@@ -16263,7 +16211,6 @@ manage_routing() {
                 read -rp "  按回车返回..." _
                 ;;
             9) update_routing_rulesets ;;
-            10) manage_block_cn ;;
             0) return ;;
             *) _err "无效选择"; _pause ;;
         esac
@@ -21581,7 +21528,10 @@ show_status() {
     fi
     
     echo -e "  状态: $status_icon $status_text"
-    
+
+    # 定时重启状态（与 6) 核心运行管理 共用同一判断）
+    show_core_restart_schedule_status
+
     # 从 ports_map 获取端口的辅助函数（纯字符串匹配）
     _get_port() {
         local proto=$1 pair
@@ -21610,57 +21560,52 @@ show_status() {
     
     # 显示分流状态
     if [[ "$rules_count" -gt 0 ]]; then
-        local warp_st=$(warp_status)
-        
         # 统计不同出口类型的数量
         local chain_count=0
         local warp_count=0
         local block_count=0
-        local unique_nodes=""
-        
+        local -a chain_nodes=()
+
         while IFS= read -r outbound; do
             [[ -z "$outbound" ]] && continue
-            if [[ "$outbound" == chain:* ]]; then
-                ((chain_count++))
-                local node_name="${outbound#chain:}"
-                # 收集唯一节点名
-                if [[ ! "$unique_nodes" =~ "$node_name" ]]; then
-                    [[ -n "$unique_nodes" ]] && unique_nodes+=","
-                    unique_nodes+="$node_name"
-                fi
-            elif [[ "$outbound" == "warp" ]]; then
-                ((warp_count++))
-            elif [[ "$outbound" == "block" ]]; then
-                ((block_count++))
-            fi
+            case "$outbound" in
+                chain:*)
+                    ((chain_count++))
+                    local node_name="${outbound#chain:}"
+                    local _seen=false _n
+                    for _n in "${chain_nodes[@]}"; do
+                        [[ "$_n" == "$node_name" ]] && _seen=true && break
+                    done
+                    [[ "$_seen" == "false" ]] && chain_nodes+=("$node_name")
+                    ;;
+                warp) ((warp_count++)) ;;
+                block) ((block_count++)) ;;
+            esac
         done < <(jq -r '.routing_rules[].outbound // ""' "$DB_FILE" 2>/dev/null)
-        
-        # 构建显示信息
-        local display_info=""
+
+        echo -e "  分流: ${G}${rules_count} 条规则${NC}"
         if [[ $chain_count -gt 0 ]]; then
-            # 统计唯一节点数
-            local node_count=$(echo "$unique_nodes" | tr ',' '\n' | wc -l)
-            if [[ $node_count -eq 1 ]]; then
-                display_info="→${unique_nodes}"
-            else
-                display_info="→${node_count}个节点"
-            fi
+            local node_desc=""
+            case ${#chain_nodes[@]} in
+                1) node_desc="${chain_nodes[0]}" ;;
+                2|3)
+                    node_desc=$(printf '%s、' "${chain_nodes[@]}")
+                    node_desc="${node_desc%、}"
+                    ;;
+                *) node_desc="${#chain_nodes[@]} 个节点" ;;
+            esac
+            echo -e "    ${G}•${NC} 链式代理 → ${C}${node_desc}${NC}"
         fi
-        if [[ $warp_count -gt 0 ]]; then
-            [[ -n "$display_info" ]] && display_info+=","
-            display_info+="WARP"
-        fi
-        if [[ $block_count -gt 0 ]]; then
-            [[ -n "$display_info" ]] && display_info+=","
-            display_info+="屏蔽"
-        fi
-        
-        echo -e "  分流: ${G}${rules_count}条规则${display_info}${NC}"
+        [[ $warp_count -gt 0 ]] && echo -e "    ${G}•${NC} WARP"
+        [[ $block_count -gt 0 ]] && echo -e "    ${G}•${NC} 屏蔽 ${G}${block_count}${NC} 条"
     fi
-    if access_restriction_enabled; then
-        echo -e "  访问限制: ${G}已启用${NC}"
+    local block_cn_desc="未启用" btpt_desc="未启用"
+    block_cn_active && block_cn_desc="已启用"
+    btpt_enabled && btpt_desc="已启用"
+    if [[ "$block_cn_desc" == "已启用" || "$btpt_desc" == "已启用" ]]; then
+        echo -e "  屏蔽规则: ${G}大陆域名+IP ${block_cn_desc} / BT-PT ${btpt_desc}${NC}"
     else
-        echo -e "  访问限制: ${D}未启用${NC}"
+        echo -e "  屏蔽规则: ${D}大陆域名+IP 未启用 / BT-PT 未启用${NC}"
     fi
 }
 
