@@ -30,7 +30,7 @@ fi
 
 
 #═══════════════════════════════════════════════════════════════════════════════
-#  多协议代理一键部署脚本 v3.6.5 [服务端]
+#  多协议代理一键部署脚本 v3.6.6 [服务端]
 #  
 #  架构升级:
 #    • Xray 核心: 处理 TCP/TLS 协议 (VLESS/VMess/Trojan/SOCKS/SS2022)
@@ -48,7 +48,7 @@ fi
 #  项目地址: https://github.com/jet3918/vless-all-in-one
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="3.6.5"
+readonly VERSION="3.6.6"
 readonly AUTHOR="jet3918"
 readonly REPO_URL="https://github.com/jet3918/vless-all-in-one"
 readonly SCRIPT_REPO="jet3918/vless-all-in-one"
@@ -13612,6 +13612,11 @@ declare -A ROUTING_PRESETS=(
     [telegram]="geosite:telegram"
     [google]="geosite:google"
     [ads]="geosite:category-ads-all"
+    # 屏蔽大陆域名+IP（含 Google Play / Apple 等白名单直连）
+    [block-cn-allow-geo]="geosite:apple,geosite:apple-pki,geosite:apple-tvplus,geosite:apple-update,geosite:itunes,geosite:icloud,geosite:beats"
+    [block-cn-allow-domain]="googleplay.com,play.google.com,play.googleapis.com,play-lh.googleusercontent.com,play-games.googleusercontent.com,play-fe.googleapis.com,dl.google.com,apple.com,gstatic.com,gstatic.cn,xn--ngstr-lra8j.com,googleapis.com,googleapis.cn"
+    [block-cn]="geosite:cn"
+    [block-cn-ip]="geoip:cn"
 )
 
 # 需要同时匹配 IP 的预设规则 (这些服务客户端会直连 IP)
@@ -13634,6 +13639,10 @@ declare -A ROUTING_PRESET_NAMES=(
     [telegram]="Telegram"
     [google]="Google"
     [ads]="广告屏蔽"
+    [block-cn-allow-geo]="大陆屏蔽-白名单(GeoSite)"
+    [block-cn-allow-domain]="大陆屏蔽-白名单(域名)"
+    [block-cn]="大陆屏蔽-域名"
+    [block-cn-ip]="大陆屏蔽-IP"
 )
 
 # 数据库：添加分流规则
@@ -14255,15 +14264,18 @@ gen_xray_routing_rules() {
                 *) all_other=$(echo "$all_other" | jq --argjson r "$rule_json" '. + [$r]') ;;
             esac
         elif [[ -n "$domains" ]]; then
-            # 检测是否是 geosite 规则
-            if [[ "$domains" == geosite:* ]]; then
+            # 检测是否是 geosite 规则 (支持逗号分隔的多个 geosite)
+            if [[ "$domains" =~ ^geosite:[^,]+(,geosite:[^,]+)*$ ]]; then
+                local geosite_array
+                geosite_array=$(echo "$domains" | tr ',' '\n' | grep -v '^$' | jq -R . | jq -s . 2>/dev/null)
+                [[ -z "$geosite_array" || "$geosite_array" == "null" ]] && geosite_array="[]"
                 # 添加 domain 规则
                 if [[ -n "$ip_family_cidr" ]]; then
-                    result=$(echo "$result" | jq --arg geosite "$domains" --arg tag "$tag" --arg key "$tag_key" --arg ip "$ip_family_cidr" \
-                        '. + [{"type": "field", "domain": [$geosite], "ip": [$ip], ($key): $tag}]')
+                    result=$(echo "$result" | jq --argjson geosites "$geosite_array" --arg tag "$tag" --arg key "$tag_key" --arg ip "$ip_family_cidr" \
+                        '. + [{"type": "field", "domain": $geosites, "ip": [$ip], ($key): $tag}]')
                 else
-                    result=$(echo "$result" | jq --arg geosite "$domains" --arg tag "$tag" --arg key "$tag_key" \
-                        '. + [{"type": "field", "domain": [$geosite], ($key): $tag}]')
+                    result=$(echo "$result" | jq --argjson geosites "$geosite_array" --arg tag "$tag" --arg key "$tag_key" \
+                        '. + [{"type": "field", "domain": $geosites, ($key): $tag}]')
                 fi
                 
                 # 检查是否有对应的 geoip 规则需要添加（拆成独立规则，OR 关系）
@@ -14401,16 +14413,18 @@ gen_singbox_routing_rules() {
                 *) all_other=$(echo "$all_other" | jq --argjson r "$rule_json" '. + [$r]') ;;
             esac
         elif [[ -n "$domains" ]]; then
-            # 检测是否是 geosite 规则
-            if [[ "$domains" == geosite:* ]]; then
+            # 检测是否是 geosite 规则 (支持逗号分隔的多个 geosite)
+            if [[ "$domains" =~ ^geosite:[^,]+(,geosite:[^,]+)*$ ]]; then
                 # Sing-box 使用 rule_set 格式，需要引用 geosite 规则集
-                local geosite_name="${domains#geosite:}"
+                local geosite_sets
+                geosite_sets=$(echo "$domains" | tr ',' '\n' | grep -v '^$' | sed 's/^geosite:/geosite-/' | jq -R . | jq -s . 2>/dev/null)
+                [[ -z "$geosite_sets" || "$geosite_sets" == "null" ]] && geosite_sets="[]"
                 if [[ -n "$ip_family_cidr" ]]; then
-                    result=$(echo "$result" | jq --arg geosite "$geosite_name" --arg tag "$tag" --arg ip "$ip_family_cidr" \
-                        '. + [{"rule_set": ["geosite-\($geosite)"], "ip_cidr": [$ip], "outbound": $tag}]')
+                    result=$(echo "$result" | jq --argjson sets "$geosite_sets" --arg tag "$tag" --arg ip "$ip_family_cidr" \
+                        '. + [{"rule_set": $sets, "ip_cidr": [$ip], "outbound": $tag}]')
                 else
-                    result=$(echo "$result" | jq --arg geosite "$geosite_name" --arg tag "$tag" \
-                        '. + [{"rule_set": ["geosite-\($geosite)"], "outbound": $tag}]')
+                    result=$(echo "$result" | jq --argjson sets "$geosite_sets" --arg tag "$tag" \
+                        '. + [{"rule_set": $sets, "outbound": $tag}]')
                 fi
             elif [[ "$domains" =~ ^geoip:[^,]+(,geoip:[^,]+)*$ ]]; then
                 # geoip 规则转换为对应 rule_set
@@ -14762,6 +14776,7 @@ access_restriction_enabled() {
     [[ ! -f "$DB_FILE" ]] && return 1
     local count
     count=$(jq '[.routing_rules[]? | select(
+        (((.type // "") | startswith("block-cn")) | not) and (
         .id == "restrict-cn-geosite" or
         .id == "restrict-cn-geoip" or
         .id == "restrict-btpt-tracker" or
@@ -14778,6 +14793,7 @@ access_restriction_enabled() {
             (.domains // "") == "geosite:public-tracker" or
             (.domains // "") == "geosite:private-tracker"
         ))
+        )
     )] | length' "$DB_FILE" 2>/dev/null)
     [[ "${count:-0}" -gt 0 ]]
 }
@@ -14792,6 +14808,7 @@ cleanup_legacy_access_restriction_rules() {
     [[ ! -f "$DB_FILE" ]] && return 0
     local tmp=$(mktemp)
     jq '.routing_rules = [.routing_rules[]? | select((
+        (((.type // "") | startswith("block-cn")) | not) and (
         .id == "restrict-cn-geosite" or
         .id == "restrict-cn-geoip" or
         .id == "restrict-btpt-tracker" or
@@ -14808,6 +14825,7 @@ cleanup_legacy_access_restriction_rules() {
             (.domains // "") == "geosite:public-tracker" or
             (.domains // "") == "geosite:private-tracker"
         ))
+        )
     ) | not)]' "$DB_FILE" > "$tmp" && mv "$tmp" "$DB_FILE"
 }
 
@@ -14827,12 +14845,15 @@ show_access_restriction_status() {
     local rules=$(db_get_routing_rules)
     local cn_enabled="否" bt_enabled="否"
     echo "$rules" | jq -e '.[] | select(
+        (((.type // "") | startswith("block-cn")) | not) and (
         .id == "restrict-cn-geosite" or
         .id == "restrict-cn-geoip" or
         .type == "restrict-cn" or
         ((.outbound // "") == "block" and ((.domains // "") == "geosite:cn" or (.domains // "") == "geoip:cn"))
+        )
     )' >/dev/null 2>&1 && cn_enabled="是"
     echo "$rules" | jq -e '.[] | select(
+        (((.type // "") | startswith("block-cn")) | not) and (
         .id == "restrict-btpt-tracker" or
         .id == "restrict-btpt-trackers" or
         .id == "restrict-btpt-pt" or
@@ -14844,12 +14865,14 @@ show_access_restriction_status() {
             (.domains // "") == "geosite:tracker,geosite:public-tracker,geosite:private-tracker" or
             (.domains // "") == "geosite:category-pt"
         ))
+        )
     )' >/dev/null 2>&1 && bt_enabled="是"
     echo -e "  禁止回国: ${G}${cn_enabled}${NC}"
     echo -e "  禁止 BT/PT: ${G}${bt_enabled}${NC}"
     echo ""
     echo -e "  ${D}当前预设规则:${NC}"
     echo "$rules" | jq -r '.[] | select(
+        (((.type // "") | startswith("block-cn")) | not) and (
         .id == "restrict-cn-geosite" or
         .id == "restrict-cn-geoip" or
         .id == "restrict-btpt-tracker" or
@@ -14866,6 +14889,7 @@ show_access_restriction_status() {
             (.domains // "") == "geosite:tracker,geosite:public-tracker,geosite:private-tracker" or
             (.domains // "") == "geosite:category-pt"
         ))
+        )
     ) | "  • " + (.id // .type // "legacy") + " -> " + (.outbound // "") + " (" + (.domains // "") + ")"' 2>/dev/null || true
     _line
     read -rp "  按回车返回... " _
@@ -14952,6 +14976,127 @@ manage_access_restrictions() {
                 fi
                 ;;
             2) show_access_restriction_status ;;
+            0) return ;;
+            *) _err "无效选择"; sleep 1 ;;
+        esac
+    done
+}
+
+#═══════════════════════════════════════════════════════════════════════════════
+# 屏蔽大陆域名+IP (Xray / Sing-box 双核心)
+# 规则优先级: 白名单直连 > geosite:cn 拦截 > geoip:cn 拦截
+#═══════════════════════════════════════════════════════════════════════════════
+BLOCK_CN_ALLOW_GEOSITE="geosite:apple,geosite:apple-pki,geosite:apple-tvplus,geosite:apple-update,geosite:itunes,geosite:icloud,geosite:beats"
+BLOCK_CN_ALLOW_DOMAINS="googleplay.com,play.google.com,play.googleapis.com,play-lh.googleusercontent.com,play-games.googleusercontent.com,play-fe.googleapis.com,dl.google.com,apple.com,gstatic.com,gstatic.cn,xn--ngstr-lra8j.com,googleapis.com,googleapis.cn"
+
+block_cn_enabled() {
+    [[ ! -f "$DB_FILE" ]] && return 1
+    local count
+    count=$(jq '[.routing_rules[]? | select(
+        .type == "block-cn" or .type == "block-cn-ip" or
+        .type == "block-cn-allow-geo" or .type == "block-cn-allow-domain"
+    )] | length' "$DB_FILE" 2>/dev/null)
+    [[ "${count:-0}" -gt 0 ]]
+}
+
+_disable_block_cn_rules() {
+    db_del_routing_rule "block-cn-allow-geo" "by_type"
+    db_del_routing_rule "block-cn-allow-domain" "by_type"
+    db_del_routing_rule "block-cn" "by_type"
+    db_del_routing_rule "block-cn-ip" "by_type"
+}
+
+show_block_cn_status() {
+    _header
+    echo -e "  ${W}屏蔽大陆域名+IP 状态${NC}"
+    _line
+    local state="否"
+    block_cn_enabled && state="是"
+    echo -e "  大陆域名+IP 屏蔽: ${G}${state}${NC}"
+    echo ""
+    echo -e "  ${D}规则说明 (按优先级):${NC}"
+    echo -e "  • 白名单 (Google Play / Apple 等) -> 直连"
+    echo -e "  • geosite:cn -> 拦截"
+    echo -e "  • geoip:cn -> 拦截"
+    if block_cn_enabled; then
+        echo ""
+        echo -e "  ${D}当前规则:${NC}"
+        db_get_routing_rules | jq -r '.[]? | select(
+            .type == "block-cn" or .type == "block-cn-ip" or
+            .type == "block-cn-allow-geo" or .type == "block-cn-allow-domain"
+        ) | "  • " + (.type // "") + " -> " + (.outbound // "") + " (" + (.domains // "") + ")"' 2>/dev/null || true
+    fi
+    _line
+    read -rp "  按回车返回... " _
+}
+
+disable_block_cn() {
+    _disable_block_cn_rules
+    if _regenerate_proxy_configs; then
+        _ok "屏蔽大陆域名+IP 已关闭"
+    else
+        _err "规则已删除，但配置重载失败，请检查核心日志"
+    fi
+    _pause
+}
+
+enable_block_cn() {
+    _header
+    echo -e "  ${W}屏蔽大陆域名+IP${NC}"
+    _line
+    echo -e "  ${D}将写入以下规则 (Xray / Sing-box 均生效):${NC}"
+    echo -e "  • Google Play / Apple 等白名单 -> 直连 (最高优先级)"
+    echo -e "  • geosite:cn -> 拦截"
+    echo -e "  • geoip:cn -> 拦截"
+    echo ""
+    echo -e "  ${D}白名单域名:${NC} ${BLOCK_CN_ALLOW_DOMAINS}"
+    echo -e "  ${D}白名单位置:${NC} ${BLOCK_CN_ALLOW_GEOSITE}"
+    echo ""
+    read -rp "  确认启用? [Y/n]: " confirm
+    [[ "$confirm" =~ ^[nN]$ ]] && return 0
+
+    # 幂等：先清理旧规则再写入
+    _disable_block_cn_rules
+
+    db_add_routing_rule "block-cn-allow-geo" "direct" "" "as_is"
+    db_add_routing_rule "block-cn-allow-domain" "direct" "" "as_is"
+    db_add_routing_rule "block-cn" "block" "" "as_is"
+    db_add_routing_rule "block-cn-ip" "block" "" "as_is"
+
+    _info "正在重建代理配置并重启核心..."
+    if _regenerate_proxy_configs; then
+        _ok "屏蔽大陆域名+IP 已启用"
+    else
+        _err "配置应用失败，请查看上方错误信息"
+    fi
+    _pause
+}
+
+manage_block_cn() {
+    while true; do
+        _header
+        echo -e "  ${W}屏蔽大陆域名+IP${NC}"
+        _line
+        local cn_state="未启用"
+        block_cn_enabled && cn_state="已启用"
+        echo -e "  当前状态: ${G}${cn_state}${NC}"
+        _line
+        local action="启用屏蔽 (大陆域名+IP)"
+        block_cn_enabled && action="关闭屏蔽 (大陆域名+IP)"
+        _item "1" "$action"
+        _item "2" "查看规则详情"
+        _item "0" "返回"
+        _line
+        read -rp "  请选择: " choice
+        case "$choice" in
+            1)
+                if block_cn_enabled; then
+                    disable_block_cn
+                else
+                    enable_block_cn
+                fi
+                ;;
+            2) show_block_cn_status ;;
             0) return ;;
             *) _err "无效选择"; sleep 1 ;;
         esac
@@ -15949,6 +16094,7 @@ manage_routing() {
         _item "7" "测试分流效果"
         _item "8" "查看当前配置"
         _item "9" "一键更新规则库 (Xray/Sing-box)"
+        _item "10" "屏蔽大陆域名+IP"
         _item "0" "返回"
         _line
         
@@ -15981,6 +16127,7 @@ manage_routing() {
                 read -rp "  按回车返回..." _
                 ;;
             9) update_routing_rulesets ;;
+            10) manage_block_cn ;;
             0) return ;;
             *) _err "无效选择"; _pause ;;
         esac
