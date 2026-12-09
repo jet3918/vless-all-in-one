@@ -15946,6 +15946,98 @@ setup_warp_ipv6_chain() {
     _pause
 }
 
+# ==================== 规则库远端更新时间 ====================
+# 用于在“一键更新规则库”界面显示远端仓库的发布时间，便于判断本地是否过期。
+#   - Xray（Loyalsoldier/v2ray-rules-dat）：优先读取 release 资产的 Last-Modified，
+#     该方式不消耗 GitHub API 配额；失败时回退到 releases/latest 的 published_at。
+#   - Sing-box（SagerNet/sing-geosite、sing-geoip）：raw.githubusercontent 不返回
+#     Last-Modified，只能读取 rule-set 分支最后一次提交时间（2 次 API 请求）。
+#   - 结果缓存 6 小时，避免频繁进入菜单触发匿名 API 限制（60 次/小时/IP）。
+ROUTING_REMOTE_CACHE_TTL=21600   # 远端日期缓存 6 小时
+ROUTING_REMOTE_STALE_TTL=86400   # 超过 1 天的旧缓存不再展示，避免误导
+
+_routing_remote_cache_fresh() {
+    local cache_file="$1" ttl="${2:-$ROUTING_REMOTE_CACHE_TTL}"
+    [[ -s "$cache_file" ]] || return 1
+    local mt now
+    mt=$(_get_file_mtime "$cache_file") || return 1
+    now=$(date +%s)
+    [[ $((now - mt)) -lt "$ttl" ]]
+}
+
+# 计算 YYYY-MM-DD 距今的天数（兼容 GNU / BSD date）
+_routing_days_since() {
+    local d="$1" ts now
+    [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+    ts=$(date -u -d "$d" +%s 2>/dev/null) || ts=$(date -j -u -f "%Y-%m-%d" "$d" +%s 2>/dev/null)
+    [[ -z "$ts" ]] && return 1
+    now=$(date +%s)
+    local days=$(( (now - ts) / 86400 ))
+    [[ $days -lt 0 ]] && days=0
+    echo "$days"
+}
+
+_routing_remote_age_note() {
+    local days
+    days=$(_routing_days_since "$1") || return 0
+    if [[ "$days" -le 0 ]]; then
+        printf '(今天)'
+    else
+        printf '(距今 %s 天)' "$days"
+    fi
+}
+
+_routing_fetch_xray_remote_date() {
+    local hdr d
+    hdr=$(curl -sI -L --connect-timeout 3 --max-time 6 --proto '=https' --tlsv1.2 \
+        "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat" 2>/dev/null \
+        | tr -d '\r' \
+        | awk 'tolower($1)=="last-modified:" { $1=""; sub(/^ /,""); print; exit }')
+    if [[ -n "$hdr" ]]; then
+        d=$(date -u -d "$hdr" +%F 2>/dev/null)
+        [[ -z "$d" ]] && d=$(date -j -u -f "%a, %d %b %Y %H:%M:%S %Z" "$hdr" +%F 2>/dev/null)
+        [[ -n "$d" ]] && { echo "$d"; return 0; }
+    fi
+    d=$(curl -sL --connect-timeout 3 --max-time 6 --proto '=https' --tlsv1.2 \
+        "https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest" 2>/dev/null \
+        | jq -r '.published_at // empty' 2>/dev/null | cut -c1-10)
+    [[ -n "$d" ]] && { echo "$d"; return 0; }
+    return 1
+}
+
+_routing_fetch_singbox_remote_date() {
+    local repo="$1" d
+    d=$(curl -sL --connect-timeout 3 --max-time 6 --proto '=https' --tlsv1.2 \
+        "https://api.github.com/repos/SagerNet/${repo}/commits?sha=rule-set&per_page=1" 2>/dev/null \
+        | jq -r 'if type == "array" then (.[0].commit.committer.date // empty) else empty end' 2>/dev/null \
+        | cut -c1-10)
+    [[ -n "$d" ]] && { echo "$d"; return 0; }
+    return 1
+}
+
+# 刷新单个远端日期缓存（key: xray / singbox_geosite / singbox_geoip）
+_routing_remote_refresh() {
+    local key="$1"
+    local cache_file="$VERSION_CACHE_DIR/routing_remote_${key}"
+    local val=""
+    [[ -d "$VERSION_CACHE_DIR" ]] || mkdir -p "$VERSION_CACHE_DIR" 2>/dev/null || return 0
+    _routing_remote_cache_fresh "$cache_file" && return 0
+    case "$key" in
+        xray)            val=$(_routing_fetch_xray_remote_date) ;;
+        singbox_geosite) val=$(_routing_fetch_singbox_remote_date sing-geosite) ;;
+        singbox_geoip)   val=$(_routing_fetch_singbox_remote_date sing-geoip) ;;
+    esac
+    [[ -n "$val" ]] && printf '%s\n' "$val" > "$cache_file" 2>/dev/null
+    return 0
+}
+
+# 读取远端日期缓存；过期太久的旧值直接丢弃，界面显示“获取失败”
+_routing_remote_cached() {
+    local cache_file="$VERSION_CACHE_DIR/routing_remote_${1}"
+    _routing_remote_cache_fresh "$cache_file" "$ROUTING_REMOTE_STALE_TTL" || return 0
+    head -n 1 "$cache_file" 2>/dev/null | tr -d '\r'
+}
+
 # 分流管理主菜单
 # 一键更新分流规则库（Xray .dat + Sing-box 远程/本地规则集）
 update_routing_rulesets() {
@@ -15979,6 +16071,39 @@ update_routing_rulesets() {
         done
     fi
     if [[ "$has_singbox" == "true" ]]; then
+        local local_srs_cnt=$(find "$CFG/ruleset" -maxdepth 1 -name '*.srs' -type f 2>/dev/null | wc -l | tr -d ' ')
+        if [[ "${local_srs_cnt:-0}" -gt 0 ]]; then
+            echo -e "  • Sing-box 本地规则集: ${G}${local_srs_cnt} 项${NC}"
+        fi
+    fi
+
+    echo -e "  ${C}远程规则库状态:${NC}"
+    # 并行获取远端更新时间（带 6 小时缓存），避免串行请求拖慢界面
+    local _rpids=()
+    if [[ "$has_xray" == "true" ]]; then
+        ( _routing_remote_refresh xray ) >/dev/null 2>&1 &
+        _rpids+=("$!")
+    fi
+    if [[ "$has_singbox" == "true" ]]; then
+        ( _routing_remote_refresh singbox_geosite ) >/dev/null 2>&1 &
+        _rpids+=("$!")
+        ( _routing_remote_refresh singbox_geoip ) >/dev/null 2>&1 &
+        _rpids+=("$!")
+    fi
+    if [[ ${#_rpids[@]} -gt 0 ]]; then
+        wait "${_rpids[@]}" 2>/dev/null || true
+    fi
+
+    if [[ "$has_xray" == "true" ]]; then
+        local xray_remote
+        xray_remote=$(_routing_remote_cached xray)
+        if [[ -n "$xray_remote" ]]; then
+            echo -e "  • Xray 规则库远端: ${G}${xray_remote} 发布${NC} $(_routing_remote_age_note "$xray_remote")"
+        else
+            echo -e "  • Xray 规则库远端: ${D}获取失败${NC}"
+        fi
+    fi
+    if [[ "$has_singbox" == "true" ]]; then
         local cache_db="$CFG/cache/singbox-cache.db"
         if [[ -s "$cache_db" ]]; then
             local cmtime csize
@@ -15988,10 +16113,21 @@ update_routing_rulesets() {
         else
             echo -e "  • Sing-box 远程规则缓存: ${D}尚未生成 (Sing-box 启动后自动拉取)${NC}"
         fi
-        local local_srs_cnt=$(find "$CFG/ruleset" -maxdepth 1 -name '*.srs' -type f 2>/dev/null | wc -l | tr -d ' ')
-        if [[ "${local_srs_cnt:-0}" -gt 0 ]]; then
-            echo -e "  • Sing-box 本地规则集: ${G}${local_srs_cnt} 项${NC}"
+
+        local sb_geo sb_ip sb_desc
+        sb_geo=$(_routing_remote_cached singbox_geosite)
+        sb_ip=$(_routing_remote_cached singbox_geoip)
+        if [[ -n "$sb_geo" ]]; then
+            sb_desc="geosite ${G}${sb_geo}${NC} $(_routing_remote_age_note "$sb_geo")"
+        else
+            sb_desc="geosite ${D}获取失败${NC}"
         fi
+        if [[ -n "$sb_ip" ]]; then
+            sb_desc="${sb_desc} / geoip ${G}${sb_ip}${NC} $(_routing_remote_age_note "$sb_ip")"
+        else
+            sb_desc="${sb_desc} / geoip ${D}获取失败${NC}"
+        fi
+        echo -e "  • Sing-box 规则集远端: ${sb_desc}"
     fi
 
     _line
